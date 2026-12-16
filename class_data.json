@@ -1,0 +1,126 @@
+{
+  "users": {
+    "8789872571": {
+      "name": "abbosbek",
+      "messages_count": 169,
+      "last_seen": "2026-12-14 19:01:53",
+      "name_registered": true,
+      "unlocked": true
+    },
+    "7809742346": {
+      "name": "Muhlisa",
+      "last_seen": "2026-12-11 22:02:37",
+      "messages_count": 11,
+      "name_registered": true,
+      "unlocked": true
+    },
+    "5912799090": {
+      "name": "manzura",
+      "last_seen": "2026-12-14 18:55:19",
+      "messages_count": 17,
+      "unlocked": true,
+      "name_registered": true
+    },
+    "8496732888": {
+      "name": "𝑴𝒖𝒏𝒊𝒔𝒂",
+      "last_seen": "2026-12-12 19:04:28",
+      "messages_count": 1
+    }
+  },
+  "schedule": {
+    "Dushanba": [
+      "Kelajak soati",
+      "Fizika",
+      "Ingliz tili",
+      "Ona tili",
+      "Rus til (n)",
+      "Algebra"
+    ],
+    "Seshanba": [
+      "Tarbiya fani",
+      "Ona tili",
+      "Ingliz tili",
+      "Jahon tarix",
+      "Geometriya",
+      "Informatika"
+    ],
+    "Chorshanba": [
+      "Jismoniy madaniyat",
+      "Davlat va huquq",
+      "Ingliz tili",
+      "Texnologiya",
+      "Algebra"
+    ],
+    "Payshanba": [
+      "Fizika",
+      "Adabiyot",
+      "Kimyo",
+      "Biologiya",
+      "Jismoniy madaniyat"
+    ],
+    "Juma": [
+      "Biologiya",
+      "Rus til (n)",
+      "Ona tili",
+      "Geografiya",
+      "O'zbekiston tarixi",
+      "Geometriya"
+    ],
+    "Shanba": [
+      "Algebra",
+      "Adabiyot",
+      "Chizmachilik",
+      "Kimyo",
+      "Iqtisodiyot",
+      "O'zbekiston tarixi"
+    ]
+  },
+  "homework": {
+    "Matematika": "142-mashq (1-4 misollar)",
+    "Ingliz tili": "Unit 4 lug‘atlarni yodlash"
+  },
+  "duties": [],
+  "students": [
+    "Ali",
+    "Vali",
+    "Madina",
+    "Jasur",
+    "Dilnoza",
+    "Sardor",
+    "Aziza",
+    "Bekzod",
+    "abbosbek",
+    "Muhlisa",
+    "manzura"
+  ],
+  "materials": [
+    {
+      "subject": "Matematika",
+      "title": "Kvadrat tenglamalar konspekti",
+      "link": "https://example.com/math.pdf"
+    },
+    {
+      "subject": "Ingliz tili",
+      "title": "Irregular verbs jadvali",
+      "link": "https://example.com/verbs.pdf"
+    }
+  ],
+  "lesson_times": [
+    "08:15 - 09:00",
+    "09:05 - 09:50",
+    "09:55 - 10:40",
+    "10:55 - 11:40",
+    "11:45 - 12:30",
+    "12:35 - 13:20"
+  ],
+  "birthdays": {
+    "to'ychiyev fazliddin": {
+      "name": "To'ychiyev Fazliddin",
+      "date": "10.03"
+    },
+    "abbosbek o'rolov": {
+      "name": "Abbosbek O'rolov",
+      "date": "15.03"
+    }
+  }
+}
