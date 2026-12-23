@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import json
 import os
 import re
@@ -7,11 +8,14 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
+import psycopg
+from psycopg.types.json import Jsonb
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -28,6 +32,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9103961374:AAGiyab0KMpd6vYD3o7jx3wN0A9q2oQu2
 WEBHOOK_HOST = os.getenv("WEBHOOK_HOST", "https://abbosbek1215.pythonanywhere.com").rstrip("/")
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", f"/webhook/{BOT_TOKEN}")
 CRON_SECRET = os.getenv("CRON_SECRET", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+STORAGE_ID = "8b_class"
 
 OWNER_IDS = {8789872571}
 ADMIN_IDS = set(OWNER_IDS)
@@ -162,27 +168,87 @@ def is_staff(uid: int, db: dict | None = None) -> bool:
     return is_owner(uid) or (uid in get_admin_ids(db))
 
 
+def _normalize_data(data: dict) -> dict:
+    if not isinstance(data, dict):
+        data = json.loads(json.dumps(DEFAULT_DATA))
+    data.setdefault("users", {})
+    data.setdefault("lesson_times", DEFAULT_DATA["lesson_times"])
+    data.setdefault("schedule", {day: list(lessons) for day, lessons in DEFAULT_DATA["schedule"].items()})
+    for day, lessons in DEFAULT_DATA["schedule"].items():
+        data["schedule"].setdefault(day, list(lessons))
+    data.setdefault("duties", [])
+    data.setdefault("duty_reminders_sent", {})
+    data.setdefault("duty_confirmations", {})
+    data.setdefault("students", [])
+    data.setdefault("birthdays", {})
+    data.setdefault("birthday_greetings_sent", {})
+    data.setdefault("instagrams", {})
+    data.setdefault("polls", [])
+    data.setdefault("admins", [])
+    return data
+
+
+def _read_payload_from_db() -> dict | None:
+    if not DATABASE_URL:
+        return None
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT payload FROM bot_storage WHERE id = %s",
+                (STORAGE_ID,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            payload = row[0]
+            if isinstance(payload, str):
+                return json.loads(payload)
+            return payload
+
+
+def _write_payload_to_db(data: dict) -> None:
+    if not DATABASE_URL:
+        return
+    with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO bot_storage (id, payload, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (id) DO UPDATE
+                SET payload = EXCLUDED.payload,
+                    updated_at = NOW()
+                """,
+                (STORAGE_ID, Jsonb(data)),
+            )
+        conn.commit()
+
+
 def load_data() -> dict:
     with FILE_LOCK:
+        if DATABASE_URL:
+            data = _read_payload_from_db()
+            if data is None:
+                if os.path.exists(DATA_FILE):
+                    with open(DATA_FILE, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                else:
+                    data = json.loads(json.dumps(DEFAULT_DATA))
+                data = _normalize_data(data)
+                _write_payload_to_db(data)
+            else:
+                data = _normalize_data(data)
+
+            if _cleanup_expired_polls(data):
+                _write_payload_to_db(data)
+            return data
+
         os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
         if not os.path.exists(DATA_FILE):
             _write_json_unlocked(json.loads(json.dumps(DEFAULT_DATA)))
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        data.setdefault("users", {})
-        data.setdefault("lesson_times", DEFAULT_DATA["lesson_times"])
-        data.setdefault("schedule", {day: list(lessons) for day, lessons in DEFAULT_DATA["schedule"].items()})
-        for day, lessons in DEFAULT_DATA["schedule"].items():
-            data["schedule"].setdefault(day, list(lessons))
-        data.setdefault("duties", [])
-        data.setdefault("duty_reminders_sent", {})
-        data.setdefault("duty_confirmations", {})
-        data.setdefault("students", [])
-        data.setdefault("birthdays", {})
-        data.setdefault("birthday_greetings_sent", {})
-        data.setdefault("instagrams", {})
-        data.setdefault("polls", [])
-        data.setdefault("admins", [])
+        data = _normalize_data(data)
         if _cleanup_expired_polls(data):
             _write_json_unlocked(data)
         return data
@@ -197,8 +263,12 @@ def _write_json_unlocked(data: dict) -> None:
 
 def save_data(data: dict) -> None:
     with FILE_LOCK:
+        normalized = _normalize_data(data)
+        if DATABASE_URL:
+            _write_payload_to_db(normalized)
+            return
         os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
-        _write_json_unlocked(data)
+        _write_json_unlocked(normalized)
 
 
 def _cleanup_expired_polls(data: dict) -> bool:
@@ -1661,12 +1731,9 @@ async def send_json_backup(callback: CallbackQuery):
         await callback.answer("Ruxsat yo‘q", show_alert=True)
         return
     data = load_data()
-    save_data(data)
-    if not os.path.exists(DATA_FILE):
-        await callback.answer("Zaxira fayl topilmadi", show_alert=True)
-        return
+    raw_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    doc = FSInputFile(DATA_FILE, filename=f"class_data_backup_{stamp}.json")
+    doc = BufferedInputFile(raw_bytes, filename=f"class_data_backup_{stamp}.json")
     await callback.message.answer_document(doc, caption=f"💾 <b>JSON zaxira nusxasi</b>\nSana: <code>{now_str()}</code>", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
     await callback.answer("Zaxira yuborildi")
 
