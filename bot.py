@@ -42,6 +42,17 @@ BASE_DIR = "/home/abbosbek1215/mysite"
 DATA_FILE = os.path.join(BASE_DIR, "class_data.json")
 INSTA_LOGO_PATH = os.path.join(BASE_DIR, "insta_logo.png")
 
+REQUIRED_CHANNEL_RAW_ID = int(os.getenv("REQUIRED_CHANNEL_ID", "6032988044"))
+REQUIRED_CHANNEL_ID = (
+    REQUIRED_CHANNEL_RAW_ID
+    if REQUIRED_CHANNEL_RAW_ID < 0
+    else int(f"-100{REQUIRED_CHANNEL_RAW_ID}")
+)
+REQUIRED_CHANNEL_URL = os.getenv(
+    "REQUIRED_CHANNEL_URL",
+    f"https://t.me/c/{abs(REQUIRED_CHANNEL_RAW_ID)}/",
+).strip()
+
 REMINDER_HOUR = 19
 REMINDER_MINUTE = 0
 BIRTHDAY_HOUR = 7
@@ -166,6 +177,29 @@ def is_admin_only(uid: int, db: dict | None = None) -> bool:
 
 def is_staff(uid: int, db: dict | None = None) -> bool:
     return is_owner(uid) or (uid in get_admin_ids(db))
+
+
+def subscription_markup() -> InlineKeyboardMarkup:
+    rows = []
+    if REQUIRED_CHANNEL_URL:
+        rows.append([InlineKeyboardButton(text="📢 Kanalga obuna bo‘lish", url=REQUIRED_CHANNEL_URL)])
+    rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def is_user_subscribed(bot: Bot, uid: int) -> bool:
+    if not REQUIRED_CHANNEL_ID:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL_ID, user_id=uid)
+        status = getattr(member, "status", "")
+        if status in {"creator", "administrator", "member"}:
+            return True
+        if status == "restricted" and getattr(member, "is_member", False):
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def _normalize_data(data: dict) -> dict:
@@ -699,6 +733,20 @@ class AccessAndActivityMiddleware(BaseMiddleware):
                 await event.answer("Avval parolni kiriting!", show_alert=True)
             return
 
+        is_sub_cb = isinstance(event, CallbackQuery) and event.data == "check_sub"
+        if not is_staff(user.id, db) and not is_sub_cb and (is_user_unlocked(user.id, db) or is_start_cmd):
+            bot: Bot | None = data_ctx.get("bot")
+            if bot and not await is_user_subscribed(bot, user.id):
+                sub_text = (
+                    '📢 <b>Botdan foydalanish uchun kanalga obuna bo‘ling!</b>\n\n'
+                    "Obuna bo‘lgach, <b>«✅ Obunani tekshirish»</b> tugmasini bosing."
+                )
+                if isinstance(event, Message):
+                    await event.answer(sub_text, reply_markup=subscription_markup(), parse_mode="HTML")
+                elif isinstance(event, CallbackQuery):
+                    await event.answer("Avval kanalga obuna bo‘ling!", show_alert=True)
+                return
+
         return await handler(event, data_ctx)
 
 
@@ -823,6 +871,50 @@ router.message.middleware(AccessAndActivityMiddleware())
 router.callback_query.middleware(AccessAndActivityMiddleware())
 
 
+@router.callback_query(F.data == "check_sub")
+async def cb_check_subscription(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    ok = await is_user_subscribed(bot, callback.from_user.id)
+    if not ok:
+        await callback.answer("❌ Hali kanalga obuna bo‘lmagansiz!", show_alert=True)
+        return
+
+    data = load_data()
+    uid = str(callback.from_user.id)
+    user_info = data.get("users", {}).get(uid, {})
+    await callback.answer("✅ Obuna tasdiqlandi!")
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    if not is_user_unlocked(callback.from_user.id, data):
+        await state.set_state(BotStates.waiting_password)
+        await callback.message.answer(
+            '🔒 <b>8-"B" sinf botiga xush kelibsiz!</b>\n\n'
+            "Botdan foydalanish uchun maxfiy <b>parolni</b> kiriting:",
+            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML",
+        )
+        return
+
+    if not (isinstance(user_info, dict) and user_info.get("name_registered")):
+        await state.set_state(BotStates.waiting_name)
+        await callback.message.answer(
+            "✅ Obuna tasdiqlandi!\n\n"
+            "Endi <b>ismingizni</b> (yoki <i>Ism Familiya</i>) yozib yuboring:",
+            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML",
+        )
+        return
+
+    role = get_user_role(callback.from_user.id, data)
+    await callback.message.answer(
+        f'✅ Xush kelibsiz, <b>{html.escape(user_info["name"])}</b>! 8-"B" sinf menyusi:',
+        reply_markup=main_menu(role),
+        parse_mode="HTML",
+    )
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -860,7 +952,7 @@ async def cmd_start(message: Message, state: FSMContext):
 
 
 @router.message(BotStates.waiting_password)
-async def check_password(message: Message, state: FSMContext):
+async def check_password(message: Message, state: FSMContext, bot: Bot):
     entered = (message.text or "").strip()
     if entered != CLASS_PASSWORD:
         await message.answer(
@@ -880,6 +972,15 @@ async def check_password(message: Message, state: FSMContext):
     record["last_seen"] = now_str()
     data["users"][uid] = record
     save_data(data)
+
+    if not is_staff(message.from_user.id, data) and not await is_user_subscribed(bot, message.from_user.id):
+        await message.answer(
+            "✅ Parol tasdiqlandi!\n\n"
+            "Davom etish uchun kanalga obuna bo‘ling va <b>«✅ Obunani tekshirish»</b> tugmasini bosing:",
+            reply_markup=subscription_markup(),
+            parse_mode="HTML",
+        )
+        return
 
     if not record.get("name_registered"):
         await state.set_state(BotStates.waiting_name)
