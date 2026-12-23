@@ -1,13 +1,10 @@
 import asyncio
 import html
-import io
 import json
 import os
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import date, datetime, timedelta
 
 import psycopg
@@ -36,17 +33,6 @@ WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", f"/webhook/{BOT_TOKEN}")
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 STORAGE_ID = "8b_class"
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
-DAILY_AI_TOKEN_LIMIT = int(os.getenv("DAILY_AI_TOKEN_LIMIT", "12000"))
-AI_MAX_OUTPUT_TOKENS = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "500"))
-AI_FALLBACK_MODELS = [
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-]
-_RESOLVED_GEMINI_MODEL: str | None = None
 
 OWNER_IDS = {8789872571}
 ADMIN_IDS = set(OWNER_IDS)
@@ -179,141 +165,6 @@ def is_admin_only(uid: int, db: dict | None = None) -> bool:
 
 def is_staff(uid: int, db: dict | None = None) -> bool:
     return is_owner(uid) or (uid in get_admin_ids(db))
-
-
-def _estimate_tokens(text: str) -> int:
-    return max(1, (len(text or "") + 3) // 4)
-
-
-def _get_user_ai_usage(record: dict) -> tuple[str, int]:
-    today_key = date.today().strftime("%Y-%m-%d")
-    if record.get("ai_tokens_date") != today_key:
-        return today_key, 0
-    return today_key, int(record.get("ai_tokens_used", 0) or 0)
-
-
-def _ai_stop_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🛑 AI rejimini tugatish", callback_data="ai_stop")]
-        ]
-    )
-
-
-def _list_gemini_models_sync() -> list[str]:
-    if not GEMINI_API_KEY:
-        return []
-    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return []
-
-    names: list[str] = []
-    for item in body.get("models") or []:
-        methods = item.get("supportedGenerationMethods") or []
-        if "generateContent" not in methods:
-            continue
-        raw_name = (item.get("name") or "").removeprefix("models/").strip()
-        if raw_name:
-            names.append(raw_name)
-    return names
-
-
-def _gemini_model_candidates() -> list[str]:
-    candidates: list[str] = []
-    for m in [_RESOLVED_GEMINI_MODEL, GEMINI_MODEL, *AI_FALLBACK_MODELS]:
-        if m and m not in candidates:
-            candidates.append(m)
-    return candidates
-
-
-def _call_gemini_sync(prompt: str, system_instruction: str = "") -> tuple[str, int]:
-    global _RESOLVED_GEMINI_MODEL
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
-
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "maxOutputTokens": AI_MAX_OUTPUT_TOKENS,
-            "temperature": 0.7,
-        },
-    }
-    if system_instruction:
-        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-
-    candidates = _gemini_model_candidates()
-    last_err: Exception | None = None
-    body: dict | None = None
-
-    for idx, model_name in enumerate(candidates):
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
-        )
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            _RESOLVED_GEMINI_MODEL = model_name
-            last_err = None
-            break
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            last_err = RuntimeError(f"Gemini HTTP {e.code} ({model_name}): {err_body[:180]}")
-            if e.code == 404 and idx == len(candidates) - 1:
-                for d_model in _list_gemini_models_sync():
-                    if d_model in candidates:
-                        continue
-                    d_url = (
-                        f"https://generativelanguage.googleapis.com/v1beta/models/"
-                        f"{d_model}:generateContent?key={GEMINI_API_KEY}"
-                    )
-                    d_req = urllib.request.Request(
-                        d_url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    try:
-                        with urllib.request.urlopen(d_req, timeout=30) as resp:
-                            body = json.loads(resp.read().decode("utf-8"))
-                        _RESOLVED_GEMINI_MODEL = d_model
-                        last_err = None
-                        break
-                    except Exception as d_err:
-                        last_err = RuntimeError(f"Gemini ({d_model}): {str(d_err)[:160]}")
-            if body is not None:
-                break
-            if e.code != 404:
-                raise last_err from e
-
-    if body is None:
-        raise last_err or RuntimeError("Mos Gemini modeli topilmadi.")
-
-    candidates_out = body.get("candidates") or []
-    parts = (
-        (candidates_out[0].get("content") or {}).get("parts") or []
-        if candidates_out
-        else []
-    )
-    reply_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-    if not reply_text:
-        reply_text = "Javob qaytarilmadi."
-
-    usage = body.get("usageMetadata") or {}
-    tokens_used = int(usage.get("totalTokenCount") or 0)
-    if tokens_used <= 0:
-        tokens_used = _estimate_tokens(prompt) + _estimate_tokens(reply_text)
-    return reply_text, tokens_used
 
 
 def _normalize_data(data: dict) -> dict:
@@ -778,7 +629,6 @@ class BotStates(StatesGroup):
     waiting_name = State()
     waiting_name_edit = State()
     waiting_anon_message = State()
-    waiting_ai_prompt = State()
     waiting_schedule_edit = State()
     waiting_broadcast = State()
     waiting_duties_edit = State()
@@ -864,7 +714,7 @@ def main_menu(role: str = "user") -> ReplyKeyboardMarkup:
         [KeyboardButton(text="📅 Dars jadvali"), KeyboardButton(text="🧹 Navbatchilik")],
         [KeyboardButton(text="🎂 Tug‘ilgan kunlar"), KeyboardButton(text="📸 Instalar")],
         [KeyboardButton(text="📊 So‘rovnomalar"), KeyboardButton(text="✉️ Adminga murojaat")],
-        [KeyboardButton(text="🤖 AI Yordamchi"), KeyboardButton(text="❓ Yordam va qoidalar")],
+        [KeyboardButton(text="❓ Yordam va qoidalar")],
     ]
     if role == "owner":
         rows.append([KeyboardButton(text="👑 Boshqaruv")])
@@ -1544,11 +1394,9 @@ async def cb_adm_limits(callback: CallbackQuery, state: FSMContext):
         _, n_max, n_rem = _user_name_limit_info(info)
         inst_entry = data.get("instagrams", {}).get(uid, {})
         _, i_max, i_rem = _user_insta_limit_info(inst_entry)
-        _, ai_used = _get_user_ai_usage(info)
-        ai_rem = max(0, DAILY_AI_TOKEN_LIMIT - ai_used)
         lines.append(
             f"• <b>{html.escape(name)}</b> (<code>{uid}</code>) — "
-            f"Ism: {n_rem}/{n_max} | Insta: {i_rem}/{i_max} | AI: {ai_rem}/{DAILY_AI_TOKEN_LIMIT}"
+            f"Ism: {n_rem}/{n_max} | Insta: {i_rem}/{i_max}"
         )
 
     lines.append("\nO‘zgartirmoqchi bo‘lgan o‘quvchining <b>Telegram ID</b> sini yuboring:")
@@ -2391,124 +2239,6 @@ async def cb_insta_remove(callback: CallbackQuery):
         await callback.answer("Sizning sahifangiz ro‘yxatda yo‘q", show_alert=True)
 
 
-@router.callback_query(F.data == "ai_stop")
-async def cb_ai_stop(callback: CallbackQuery, state: FSMContext):
-    current = await state.get_state()
-    if current == BotStates.waiting_ai_prompt.state:
-        await state.clear()
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    data = load_data()
-    role = get_user_role(callback.from_user.id, data)
-    await callback.answer("AI rejimi tugatildi")
-    await callback.message.answer("🛑 AI rejimi tugatildi. Oddiy menyuga qaytdingiz.", reply_markup=main_menu(role))
-
-
-@router.message(F.text == "🤖 AI Yordamchi")
-async def ask_ai_prompt(message: Message, state: FSMContext):
-    data = load_data()
-    uid = str(message.from_user.id)
-    rec = data.get("users", {}).get(uid, {})
-    if not isinstance(rec, dict):
-        rec = {}
-    _, used = _get_user_ai_usage(rec)
-    await state.set_state(BotStates.waiting_ai_prompt)
-
-    if is_owner(message.from_user.id):
-        limit_info = f"Ega uchun cheklov yo‘q (bugun ishlatilgan: <b>{used}</b> token)."
-    else:
-        rem = max(0, DAILY_AI_TOKEN_LIMIT - used)
-        limit_info = f"Qolgan limit: <b>{rem}</b> / <b>{DAILY_AI_TOKEN_LIMIT}</b> token."
-
-    await message.answer(
-        f"🤖 <b>AI Yordamchi yoqildi</b>\n{limit_info}\n\n"
-        "Endi savollaringizni ketma-ket yozavering. Tugatish uchun javob tagidagi "
-        "<b>«🛑 AI rejimini tugatish»</b> tugmasini bosing.",
-        reply_markup=_ai_stop_markup(),
-        parse_mode="HTML",
-    )
-
-
-@router.message(BotStates.waiting_ai_prompt)
-async def handle_ai_prompt(message: Message, state: FSMContext):
-    prompt = (message.text or "").strip()
-    if not prompt:
-        return
-    if prompt.startswith("/"):
-        await state.clear()
-        return
-
-    menu_texts = {
-        "📅 Dars jadvali",
-        "🧹 Navbatchilik",
-        "🎂 Tug‘ilgan kunlar",
-        "📸 Instalar",
-        "📊 So‘rovnomalar",
-        "✉️ Adminga murojaat",
-        "❓ Yordam va qoidalar",
-        "👑 Boshqaruv",
-        "🛡 Admin panel",
-    }
-    if prompt in menu_texts:
-        await state.clear()
-        return
-
-    data = load_data()
-    uid = str(message.from_user.id)
-    rec = data.setdefault("users", {}).setdefault(uid, {})
-    if not isinstance(rec, dict):
-        rec = {}
-        data["users"][uid] = rec
-
-    today_key, used = _get_user_ai_usage(rec)
-    owner_flag = is_owner(message.from_user.id)
-
-    if not owner_flag and used >= DAILY_AI_TOKEN_LIMIT:
-        await state.clear()
-        await message.answer(
-            f"🚫 Bugungi AI token limitingiz tugadi (<b>{DAILY_AI_TOKEN_LIMIT}</b> token). Ertaga davom eting.",
-            reply_markup=main_menu(get_user_role(message.from_user.id, data)),
-            parse_mode="HTML",
-        )
-        return
-
-    wait_msg = await message.answer("⏳ Javob tayyorlanmoqda...")
-    try:
-        system_instr = (
-            'Siz 8-"B" sinf Telegram botidagi yordamchi AI siz. '
-            "Javoblarni o‘zbek tilida, qisqa, tushunarli va foydali bering."
-        )
-        reply_text, tokens_used = await asyncio.to_thread(
-            _call_gemini_sync, prompt, system_instr
-        )
-    except Exception as e:
-        await wait_msg.edit_text(
-            f"❌ AI vaqtincha javob bera olmadi: <code>{html.escape(str(e)[:220])}</code>",
-            reply_markup=_ai_stop_markup(),
-            parse_mode="HTML",
-        )
-        return
-
-    new_used = used + tokens_used
-    rec["ai_tokens_date"] = today_key
-    rec["ai_tokens_used"] = new_used
-    save_data(data)
-
-    if owner_flag:
-        footer = f"\n\n<i>Token: +{tokens_used} (bugun: {new_used})</i>"
-    else:
-        rem = max(0, DAILY_AI_TOKEN_LIMIT - new_used)
-        footer = f"\n\n<i>Token: +{tokens_used} • Qolgan: {rem}/{DAILY_AI_TOKEN_LIMIT}</i>"
-
-    await wait_msg.edit_text(
-        html.escape(reply_text[:3900]) + footer,
-        reply_markup=_ai_stop_markup(),
-        parse_mode="HTML",
-    )
-
-
 @router.message(F.text == "❓ Yordam va qoidalar")
 async def show_help(message: Message):
     help_text = (
@@ -2519,8 +2249,7 @@ async def show_help(message: Message):
         "• <b>🎂 Tug‘ilgan kunlar</b> — yaqinlashayotgan tug‘ilgan kunlar taqvimi.\n"
         "• <b>📸 Instalar</b> — sinfdoshlarning ochiq Instagram <code>@username</code> ro‘yxati.\n"
         "• <b>📊 So‘rovnomalar</b> — sinf ovoz berishlari (<b>24 soat</b> faol).\n"
-        "• <b>✉️ Adminga murojaat</b> — shaxsiy savol yoki muammoni adminga yuborish.\n"
-        "• <b>🤖 AI Yordamchi</b> — o‘quv savollariga yordam (kunlik token limiti bilan).\n\n"
+        "• <b>✉️ Adminga murojaat</b> — shaxsiy savol yoki muammoni adminga yuborish.\n\n"
         "<b>⚙️ Foydali buyruqlar:</b>\n"
         "• <code>/start</code> — menyuni yangilash yoki kirishni tekshirish.\n"
         "• <code>/ism</code> — botdagi ismingizni o‘zgartirish (limit asosida).\n\n"
