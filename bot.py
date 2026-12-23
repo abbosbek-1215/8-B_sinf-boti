@@ -2313,9 +2313,9 @@ async def forward_anon_message(message: Message, state: FSMContext, bot: Bot):
     display_name = saved_name or sender.full_name or f"ID:{sender_id}"
     reply_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💬 Javob yozish", callback_data=f"reply_to:{sender_id}")]])
     safe_text = html.escape(message.text or "")
-    for admin_id in (OWNER_IDS | get_admin_ids(data)):
+    for owner_id in OWNER_IDS:
         try:
-            await bot.send_message(admin_id, f"<b>📩 Yangi murojaat:</b>\n👤 Kimdan: <b>{html.escape(display_name)}</b> (<code>{sender_id}</code>)\n\n{safe_text}", reply_markup=reply_kb, parse_mode="HTML")
+            await bot.send_message(owner_id, f"<b>📩 Yangi murojaat:</b>\n👤 Kimdan: <b>{html.escape(display_name)}</b> (<code>{sender_id}</code>)\n\n{safe_text}", reply_markup=reply_kb, parse_mode="HTML")
         except Exception:
             pass
     await message.answer("✅ Murojaatingiz adminga yuborildi.")
