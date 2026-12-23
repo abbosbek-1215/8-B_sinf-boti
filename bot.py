@@ -38,9 +38,15 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 STORAGE_ID = "8b_class"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
 DAILY_AI_TOKEN_LIMIT = int(os.getenv("DAILY_AI_TOKEN_LIMIT", "12000"))
 AI_MAX_OUTPUT_TOKENS = int(os.getenv("AI_MAX_OUTPUT_TOKENS", "500"))
+AI_FALLBACK_MODELS = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+]
+_RESOLVED_GEMINI_MODEL: str | None = None
 
 OWNER_IDS = {8789872571}
 ADMIN_IDS = set(OWNER_IDS)
@@ -48,17 +54,6 @@ CLASS_PASSWORD = "2027"
 BASE_DIR = "/home/abbosbek1215/mysite"
 DATA_FILE = os.path.join(BASE_DIR, "class_data.json")
 INSTA_LOGO_PATH = os.path.join(BASE_DIR, "insta_logo.png")
-
-REQUIRED_CHANNEL_RAW_ID = int(os.getenv("REQUIRED_CHANNEL_ID", "6032988044"))
-REQUIRED_CHANNEL_ID = (
-    REQUIRED_CHANNEL_RAW_ID
-    if REQUIRED_CHANNEL_RAW_ID < 0
-    else int(f"-100{REQUIRED_CHANNEL_RAW_ID}")
-)
-REQUIRED_CHANNEL_URL = os.getenv(
-    "REQUIRED_CHANNEL_URL",
-    f"https://t.me/c/{abs(REQUIRED_CHANNEL_RAW_ID)}/",
-).strip()
 
 REMINDER_HOUR = 19
 REMINDER_MINUTE = 0
@@ -186,29 +181,6 @@ def is_staff(uid: int, db: dict | None = None) -> bool:
     return is_owner(uid) or (uid in get_admin_ids(db))
 
 
-def subscription_markup() -> InlineKeyboardMarkup:
-    rows = []
-    if REQUIRED_CHANNEL_URL:
-        rows.append([InlineKeyboardButton(text="📢 Kanalga obuna bo‘lish", url=REQUIRED_CHANNEL_URL)])
-    rows.append([InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-async def is_user_subscribed(bot: Bot, uid: int) -> bool:
-    if not REQUIRED_CHANNEL_ID:
-        return True
-    try:
-        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL_ID, user_id=uid)
-        status = getattr(member, "status", "")
-        if status in {"creator", "administrator", "member"}:
-            return True
-        if status == "restricted" and getattr(member, "is_member", False):
-            return True
-        return False
-    except Exception:
-        return False
-
-
 def _estimate_tokens(text: str) -> int:
     return max(1, (len(text or "") + 3) // 4)
 
@@ -220,14 +192,49 @@ def _get_user_ai_usage(record: dict) -> tuple[str, int]:
     return today_key, int(record.get("ai_tokens_used", 0) or 0)
 
 
+def _ai_stop_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛑 AI rejimini tugatish", callback_data="ai_stop")]
+        ]
+    )
+
+
+def _list_gemini_models_sync() -> list[str]:
+    if not GEMINI_API_KEY:
+        return []
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+
+    names: list[str] = []
+    for item in body.get("models") or []:
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        raw_name = (item.get("name") or "").removeprefix("models/").strip()
+        if raw_name:
+            names.append(raw_name)
+    return names
+
+
+def _gemini_model_candidates() -> list[str]:
+    candidates: list[str] = []
+    for m in [_RESOLVED_GEMINI_MODEL, GEMINI_MODEL, *AI_FALLBACK_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
 def _call_gemini_sync(prompt: str, system_instruction: str = "") -> tuple[str, int]:
+    global _RESOLVED_GEMINI_MODEL
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY sozlanmagan.")
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -238,23 +245,64 @@ def _call_gemini_sync(prompt: str, system_instruction: str = "") -> tuple[str, i
     if system_instruction:
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Gemini HTTP {e.code}: {err_body[:200]}") from e
+    candidates = _gemini_model_candidates()
+    last_err: Exception | None = None
+    body: dict | None = None
 
-    candidates = body.get("candidates") or []
+    for idx, model_name in enumerate(candidates):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            _RESOLVED_GEMINI_MODEL = model_name
+            last_err = None
+            break
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            last_err = RuntimeError(f"Gemini HTTP {e.code} ({model_name}): {err_body[:180]}")
+            if e.code == 404 and idx == len(candidates) - 1:
+                for d_model in _list_gemini_models_sync():
+                    if d_model in candidates:
+                        continue
+                    d_url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{d_model}:generateContent?key={GEMINI_API_KEY}"
+                    )
+                    d_req = urllib.request.Request(
+                        d_url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(d_req, timeout=30) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                        _RESOLVED_GEMINI_MODEL = d_model
+                        last_err = None
+                        break
+                    except Exception as d_err:
+                        last_err = RuntimeError(f"Gemini ({d_model}): {str(d_err)[:160]}")
+            if body is not None:
+                break
+            if e.code != 404:
+                raise last_err from e
+
+    if body is None:
+        raise last_err or RuntimeError("Mos Gemini modeli topilmadi.")
+
+    candidates_out = body.get("candidates") or []
     parts = (
-        (candidates[0].get("content") or {}).get("parts") or []
-        if candidates
+        (candidates_out[0].get("content") or {}).get("parts") or []
+        if candidates_out
         else []
     )
     reply_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -800,20 +848,6 @@ class AccessAndActivityMiddleware(BaseMiddleware):
                 await event.answer("Avval parolni kiriting!", show_alert=True)
             return
 
-        is_sub_cb = isinstance(event, CallbackQuery) and event.data == "check_sub"
-        if not is_staff(user.id, db) and not is_sub_cb and (is_user_unlocked(user.id, db) or is_start_cmd):
-            bot: Bot | None = data_ctx.get("bot")
-            if bot and not await is_user_subscribed(bot, user.id):
-                sub_text = (
-                    '📢 <b>Botdan foydalanish uchun kanalga obuna bo‘ling!</b>\n\n'
-                    "Obuna bo‘lgach, <b>«✅ Obunani tekshirish»</b> tugmasini bosing."
-                )
-                if isinstance(event, Message):
-                    await event.answer(sub_text, reply_markup=subscription_markup(), parse_mode="HTML")
-                elif isinstance(event, CallbackQuery):
-                    await event.answer("Avval kanalga obuna bo‘ling!", show_alert=True)
-                return
-
         return await handler(event, data_ctx)
 
 
@@ -938,50 +972,6 @@ router.message.middleware(AccessAndActivityMiddleware())
 router.callback_query.middleware(AccessAndActivityMiddleware())
 
 
-@router.callback_query(F.data == "check_sub")
-async def cb_check_subscription(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    ok = await is_user_subscribed(bot, callback.from_user.id)
-    if not ok:
-        await callback.answer("❌ Hali kanalga obuna bo‘lmagansiz!", show_alert=True)
-        return
-
-    data = load_data()
-    uid = str(callback.from_user.id)
-    user_info = data.get("users", {}).get(uid, {})
-    await callback.answer("✅ Obuna tasdiqlandi!")
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-    if not is_user_unlocked(callback.from_user.id, data):
-        await state.set_state(BotStates.waiting_password)
-        await callback.message.answer(
-            '🔒 <b>8-"B" sinf botiga xush kelibsiz!</b>\n\n'
-            "Botdan foydalanish uchun maxfiy <b>parolni</b> kiriting:",
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="HTML",
-        )
-        return
-
-    if not (isinstance(user_info, dict) and user_info.get("name_registered")):
-        await state.set_state(BotStates.waiting_name)
-        await callback.message.answer(
-            "✅ Obuna tasdiqlandi!\n\n"
-            "Endi <b>ismingizni</b> (yoki <i>Ism Familiya</i>) yozib yuboring:",
-            reply_markup=ReplyKeyboardRemove(),
-            parse_mode="HTML",
-        )
-        return
-
-    role = get_user_role(callback.from_user.id, data)
-    await callback.message.answer(
-        f'✅ Xush kelibsiz, <b>{html.escape(user_info["name"])}</b>! 8-"B" sinf menyusi:',
-        reply_markup=main_menu(role),
-        parse_mode="HTML",
-    )
-
-
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -1019,7 +1009,7 @@ async def cmd_start(message: Message, state: FSMContext):
 
 
 @router.message(BotStates.waiting_password)
-async def check_password(message: Message, state: FSMContext, bot: Bot):
+async def check_password(message: Message, state: FSMContext):
     entered = (message.text or "").strip()
     if entered != CLASS_PASSWORD:
         await message.answer(
@@ -1039,15 +1029,6 @@ async def check_password(message: Message, state: FSMContext, bot: Bot):
     record["last_seen"] = now_str()
     data["users"][uid] = record
     save_data(data)
-
-    if not is_staff(message.from_user.id, data) and not await is_user_subscribed(bot, message.from_user.id):
-        await message.answer(
-            "✅ Parol tasdiqlandi!\n\n"
-            "Davom etish uchun kanalga obuna bo‘ling va <b>«✅ Obunani tekshirish»</b> tugmasini bosing:",
-            reply_markup=subscription_markup(),
-            parse_mode="HTML",
-        )
-        return
 
     if not record.get("name_registered"):
         await state.set_state(BotStates.waiting_name)
@@ -1563,7 +1544,12 @@ async def cb_adm_limits(callback: CallbackQuery, state: FSMContext):
         _, n_max, n_rem = _user_name_limit_info(info)
         inst_entry = data.get("instagrams", {}).get(uid, {})
         _, i_max, i_rem = _user_insta_limit_info(inst_entry)
-        lines.append(f"• <b>{html.escape(name)}</b> (<code>{uid}</code>) — Ism: {n_rem}/{n_max} | Insta: {i_rem}/{i_max}")
+        _, ai_used = _get_user_ai_usage(info)
+        ai_rem = max(0, DAILY_AI_TOKEN_LIMIT - ai_used)
+        lines.append(
+            f"• <b>{html.escape(name)}</b> (<code>{uid}</code>) — "
+            f"Ism: {n_rem}/{n_max} | Insta: {i_rem}/{i_max} | AI: {ai_rem}/{DAILY_AI_TOKEN_LIMIT}"
+        )
 
     lines.append("\nO‘zgartirmoqchi bo‘lgan o‘quvchining <b>Telegram ID</b> sini yuboring:")
     await state.set_state(BotStates.waiting_limit_user)
@@ -2405,6 +2391,21 @@ async def cb_insta_remove(callback: CallbackQuery):
         await callback.answer("Sizning sahifangiz ro‘yxatda yo‘q", show_alert=True)
 
 
+@router.callback_query(F.data == "ai_stop")
+async def cb_ai_stop(callback: CallbackQuery, state: FSMContext):
+    current = await state.get_state()
+    if current == BotStates.waiting_ai_prompt.state:
+        await state.clear()
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    data = load_data()
+    role = get_user_role(callback.from_user.id, data)
+    await callback.answer("AI rejimi tugatildi")
+    await callback.message.answer("🛑 AI rejimi tugatildi. Oddiy menyuga qaytdingiz.", reply_markup=main_menu(role))
+
+
 @router.message(F.text == "🤖 AI Yordamchi")
 async def ask_ai_prompt(message: Message, state: FSMContext):
     data = load_data()
@@ -2422,7 +2423,10 @@ async def ask_ai_prompt(message: Message, state: FSMContext):
         limit_info = f"Qolgan limit: <b>{rem}</b> / <b>{DAILY_AI_TOKEN_LIMIT}</b> token."
 
     await message.answer(
-        f"🤖 <b>AI Yordamchi</b>\n{limit_info}\n\nSavolingizni yozing:",
+        f"🤖 <b>AI Yordamchi yoqildi</b>\n{limit_info}\n\n"
+        "Endi savollaringizni ketma-ket yozavering. Tugatish uchun javob tagidagi "
+        "<b>«🛑 AI rejimini tugatish»</b> tugmasini bosing.",
+        reply_markup=_ai_stop_markup(),
         parse_mode="HTML",
     )
 
@@ -2430,7 +2434,24 @@ async def ask_ai_prompt(message: Message, state: FSMContext):
 @router.message(BotStates.waiting_ai_prompt)
 async def handle_ai_prompt(message: Message, state: FSMContext):
     prompt = (message.text or "").strip()
-    if not prompt or prompt.startswith("/"):
+    if not prompt:
+        return
+    if prompt.startswith("/"):
+        await state.clear()
+        return
+
+    menu_texts = {
+        "📅 Dars jadvali",
+        "🧹 Navbatchilik",
+        "🎂 Tug‘ilgan kunlar",
+        "📸 Instalar",
+        "📊 So‘rovnomalar",
+        "✉️ Adminga murojaat",
+        "❓ Yordam va qoidalar",
+        "👑 Boshqaruv",
+        "🛡 Admin panel",
+    }
+    if prompt in menu_texts:
         await state.clear()
         return
 
@@ -2448,6 +2469,7 @@ async def handle_ai_prompt(message: Message, state: FSMContext):
         await state.clear()
         await message.answer(
             f"🚫 Bugungi AI token limitingiz tugadi (<b>{DAILY_AI_TOKEN_LIMIT}</b> token). Ertaga davom eting.",
+            reply_markup=main_menu(get_user_role(message.from_user.id, data)),
             parse_mode="HTML",
         )
         return
@@ -2463,7 +2485,8 @@ async def handle_ai_prompt(message: Message, state: FSMContext):
         )
     except Exception as e:
         await wait_msg.edit_text(
-            f"❌ AI vaqtincha javob bera olmadi: <code>{html.escape(str(e)[:180])}</code>",
+            f"❌ AI vaqtincha javob bera olmadi: <code>{html.escape(str(e)[:220])}</code>",
+            reply_markup=_ai_stop_markup(),
             parse_mode="HTML",
         )
         return
@@ -2479,7 +2502,11 @@ async def handle_ai_prompt(message: Message, state: FSMContext):
         rem = max(0, DAILY_AI_TOKEN_LIMIT - new_used)
         footer = f"\n\n<i>Token: +{tokens_used} • Qolgan: {rem}/{DAILY_AI_TOKEN_LIMIT}</i>"
 
-    await wait_msg.edit_text(html.escape(reply_text[:3900]) + footer, parse_mode="HTML")
+    await wait_msg.edit_text(
+        html.escape(reply_text[:3900]) + footer,
+        reply_markup=_ai_stop_markup(),
+        parse_mode="HTML",
+    )
 
 
 @router.message(F.text == "❓ Yordam va qoidalar")
