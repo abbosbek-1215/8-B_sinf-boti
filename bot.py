@@ -883,7 +883,7 @@ async def check_password(message: Message, state: FSMContext):
     if not record.get("name_registered"):
         await state.set_state(BotStates.waiting_name)
         await message.answer(
-            "✅ Parol tasdiqlandi! Davom etish uchun <b>ismingizni</b> yozib yuboring:",
+            "✅ Parol tasdiqlandi! Davom etish uchun <b>Ism Familyangizni</b> yozib yuboring:",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML",
         )
