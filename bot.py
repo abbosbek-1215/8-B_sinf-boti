@@ -2867,5 +2867,3 @@ def cron_tick():
 
     return jsonify({"ok": True, "result": _run_coro(_tick())})
 ```[cite: 9]
-
-Faylni saqlab, xostingda qayta deploy/reload qiling va `5912799090` ID bilan `/start` hamda `/admin` ni tekshiring[cite: 9].
