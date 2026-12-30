@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import html
 import json
 import os
@@ -6,6 +7,7 @@ import re
 import threading
 import time
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -30,9 +32,13 @@ from flask import Flask, jsonify, request
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9103961374:AAGiyab0KMpd6vYD3o7jx3wN0A9q2oQu2bU")
 WEBHOOK_HOST = os.getenv("WEBHOOK_HOST", "https://abbosbek1215.pythonanywhere.com").rstrip("/")
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", f"/webhook/{BOT_TOKEN}")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 STORAGE_ID = "8b_class"
+
+TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
+FORWARD_TO_ADMINS = os.getenv("FORWARD_TO_ADMINS", "1").strip().lower() in {"1", "true", "yes", "on"}
 
 REQUIRED_CHANNEL_USERNAME = os.getenv("REQUIRED_CHANNEL_USERNAME", "neyrodunyo_news").lstrip("@").strip()
 REQUIRED_CHANNEL_ID_RAW = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
@@ -97,6 +103,14 @@ MONTH_NAMES_TO_MM = {
     "noyobr": "11",
     "dekabr": "12",
 }
+
+
+def now_tashkent() -> datetime:
+    return datetime.now(TASHKENT_TZ)
+
+
+def today_tashkent() -> date:
+    return now_tashkent().date()
 
 
 def parse_birthday_date(raw_date: str) -> str | None:
@@ -213,7 +227,7 @@ FILE_LOCK = threading.Lock()
 
 
 def now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_tashkent().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def is_owner(uid: int) -> bool:
@@ -387,7 +401,7 @@ def _cleanup_expired_polls(data: dict) -> bool:
         created_ts = poll.get("created_ts")
         if created_ts is None and poll.get("created_at"):
             try:
-                created_ts = datetime.strptime(poll["created_at"], "%Y-%m-%d %H:%M:%S").timestamp()
+                created_ts = datetime.strptime(poll["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TASHKENT_TZ).timestamp()
             except ValueError:
                 created_ts = now_ts
         if now_ts - float(created_ts or now_ts) >= POLL_TTL_SECONDS:
@@ -436,6 +450,13 @@ def _normalize_gender(raw: str | None) -> str:
     if val in {"qiz", "qiz bola", "girl", "female", "q"}:
         return "qiz"
     return "o'g'il"
+
+
+def _parse_optional_uid(raw: str | None) -> int | None:
+    s = (raw or "").strip()
+    if s.isdigit():
+        return int(s)
+    return None
 
 
 def duty_confirm_markup(date_key: str) -> InlineKeyboardMarkup:
@@ -575,7 +596,7 @@ def format_duties_message(groups: list[list[str]]) -> str:
 def get_tomorrow_duty_group(groups: list[list[str]], target_date: date | None = None) -> tuple[int, list[str], str] | None:
     if not groups:
         return None
-    today = target_date or date.today()
+    today = target_date or today_tashkent()
     tomorrow = today + timedelta(days=1)
     tomorrow_weekday = tomorrow.weekday()
 
@@ -603,7 +624,7 @@ def format_tomorrow_duty_message(groups: list[list[str]], db: dict | None = None
         lines.append(f"   {idx}. {html.escape(name.strip())}")
 
     if isinstance(db, dict):
-        tomorrow_key = (date.today() + timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow_key = (today_tashkent() + timedelta(days=1)).strftime("%Y-%m-%d")
         conf = db.get("duty_confirmations", {}).get(tomorrow_key, {})
         if isinstance(conf, dict) and conf:
             names = [html.escape(v.get("name") or k) for k, v in conf.items() if isinstance(v, dict)]
@@ -733,6 +754,8 @@ class BotStates(StatesGroup):
     waiting_name_edit = State()
     waiting_anon_message = State()
     waiting_schedule_edit = State()
+    waiting_schedule_quick = State()
+    waiting_lesson_times = State()
     waiting_broadcast = State()
     waiting_duties_edit = State()
     waiting_reply_text = State()
@@ -884,6 +907,10 @@ def owner_panel_menu() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="📊 Statistika va faollik", callback_data="adm_stats"),
                 InlineKeyboardButton(text="🛠 Jadvalni kiritish", callback_data="adm_schedule"),
+            ],
+            [
+                InlineKeyboardButton(text="⚡ Tezkor jadval", callback_data="adm_schedule_quick"),
+                InlineKeyboardButton(text="⏱ Dars vaqtlari", callback_data="adm_lesson_times"),
             ],
             [
                 InlineKeyboardButton(text="🧹 Navbatchilarni tahrirlash", callback_data="adm_duties"),
@@ -1901,7 +1928,7 @@ async def send_json_backup(callback: CallbackQuery):
         return
     data = load_data()
     raw_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    stamp = now_tashkent().strftime("%Y%m%d_%H%M")
     doc = BufferedInputFile(raw_bytes, filename=f"class_data_backup_{stamp}.json")
     await callback.message.answer_document(doc, caption=f"💾 <b>JSON zaxira nusxasi</b>\nSana: <code>{now_str()}</code>", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
     await callback.answer("Zaxira yuborildi")
@@ -1916,7 +1943,7 @@ async def show_admin_stats(callback: CallbackQuery):
     data = load_data()
     users = data.get("users", {})
     total_users = len(users)
-    now = datetime.now()
+    now = now_tashkent()
     active_24h = 0
     lines = [f"<b>📊 Bot statistikasi</b>\nJami foydalanuvchilar: <b>{total_users}</b>\n"]
 
@@ -1930,7 +1957,7 @@ async def show_admin_stats(callback: CallbackQuery):
 
         status = "⚪️ Noaniq"
         try:
-            last_dt = datetime.strptime(last_seen_str, "%Y-%m-%d %H:%M:%S")
+            last_dt = datetime.strptime(last_seen_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TASHKENT_TZ)
             diff = now - last_dt
             if diff <= timedelta(hours=24):
                 status = "🟢 Faol (24s)"
@@ -1986,6 +2013,115 @@ async def save_schedule_edit(message: Message, state: FSMContext):
     await message.answer(f"✅ <b>{html.escape(day)}</b> dars jadvali yangilandi:\n" + html.escape(", ".join(lessons)), reply_markup=main_menu("owner"), parse_mode="HTML")
 
 
+@router.callback_query(F.data == "adm_schedule_quick")
+async def cb_ask_schedule_quick(callback: CallbackQuery, state: FSMContext):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    await state.set_state(BotStates.waiting_schedule_quick)
+    await callback.message.answer(
+        "⚡ <b>Tezkor jadval o‘zgartirish</b>\n\n"
+        "• Bayram kuni: <code>Dushanba: bayram kuni</code>\n"
+        "• Darsni bekor qilish: <code>Dushanba: 3-soat bekor</code>\n"
+        "• Darsni almashtirish: <code>Seshanba: 2-soat = Matematika</code>",
+        reply_markup=admin_action_nav_menu(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_schedule_quick)
+async def save_schedule_quick(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id):
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    if ":" not in raw:
+        await message.answer("❌ Format noto‘g‘ri. Masalan: <code>Dushanba: 3-soat bekor</code>", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+        return
+
+    day_raw, cmd_raw = raw.split(":", 1)
+    day = day_raw.strip().capitalize()
+    cmd = cmd_raw.strip()
+    cmd_lower = cmd.lower()
+
+    data = load_data()
+    schedule = data.setdefault("schedule", {})
+    lessons = list(schedule.get(day, []))
+
+    if cmd_lower in {"bayram", "bayram kuni"}:
+        schedule[day] = ["Bayram kuni"]
+        save_data(data)
+        await state.clear()
+        await message.answer(f"🎉 <b>{html.escape(day)}</b> bayram kuni deb belgilandi.", reply_markup=main_menu("owner"), parse_mode="HTML")
+        return
+
+    m_cancel = re.fullmatch(r"(\d+)\s*-?\s*soat\s+bekor", cmd_lower)
+    if m_cancel:
+        idx = int(m_cancel.group(1)) - 1
+        if 0 <= idx < len(lessons):
+            removed = lessons.pop(idx)
+            schedule[day] = lessons
+            save_data(data)
+            await state.clear()
+            await message.answer(f"✅ <b>{html.escape(day)}</b> jadvalidan {idx + 1}-soat (<b>{html.escape(removed)}</b>) olib tashlandi.", reply_markup=main_menu("owner"), parse_mode="HTML")
+            return
+        await message.answer("❌ Bunday dars soati topilmadi.", reply_markup=admin_action_nav_menu())
+        return
+
+    if "=" in cmd:
+        left, right = cmd.split("=", 1)
+        m_sub = re.search(r"(\d+)", left)
+        new_subj = right.strip()
+        if m_sub and new_subj:
+            idx = int(m_sub.group(1)) - 1
+            if 0 <= idx < len(lessons):
+                lessons[idx] = new_subj
+                schedule[day] = lessons
+                save_data(data)
+                await state.clear()
+                await message.answer(f"✅ <b>{html.escape(day)}</b> {idx + 1}-soati <b>{html.escape(new_subj)}</b> ga o‘zgartirildi.", reply_markup=main_menu("owner"), parse_mode="HTML")
+                return
+
+    await message.answer("❌ Buyruq tanilmadi. <code>bayram kuni</code>, <code>3-soat bekor</code> yoki <code>2-soat = Fan</code> yozing.", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "adm_lesson_times")
+async def cb_ask_lesson_times(callback: CallbackQuery, state: FSMContext):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Ruxsat yo‘q", show_alert=True)
+        return
+    data = load_data()
+    times = data.get("lesson_times", DEFAULT_DATA["lesson_times"])
+    current = ", ".join(times)
+    await state.set_state(BotStates.waiting_lesson_times)
+    await callback.message.answer(
+        f"⏱ <b>Dars soatlari vaqti</b>\n\nHozirgi: <code>{html.escape(current)}</code>\n\n"
+        "Yangi vaqtlarni vergul bilan yuboring:\n"
+        "<code>08:15 - 09:00, 09:05 - 09:50, 09:55 - 10:40</code>",
+        reply_markup=admin_action_nav_menu(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_lesson_times)
+async def save_lesson_times(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id):
+        await state.clear()
+        return
+    raw = (message.text or "").strip()
+    times = [t.strip() for t in raw.replace("\n", ",").split(",") if t.strip()]
+    if not times:
+        await message.answer("❌ Kamida 1 ta vaqt oralig‘i kiriting.", reply_markup=admin_action_nav_menu())
+        return
+    data = load_data()
+    data["lesson_times"] = times
+    save_data(data)
+    await state.clear()
+    await message.answer(f"✅ Dars vaqtlari yangilandi (<b>{len(times)}</b> ta).", reply_markup=main_menu("owner"), parse_mode="HTML")
+
+
 @router.callback_query(F.data == "adm_duties")
 async def cb_ask_duties(callback: CallbackQuery, state: FSMContext):
     if not is_owner(callback.from_user.id):
@@ -2036,8 +2172,8 @@ async def cb_ask_birthday(callback: CallbackQuery, state: FSMContext):
         return
     await state.set_state(BotStates.waiting_birthday_edit)
     await callback.message.answer(
-        "Sinfdoshning ismi, tug‘ilgan kuni va jinsini shu ko‘rinishda yuboring:\n"
-        "<code>Ism: 15-mart, qiz</code> yoki <code>Ism: 15-mart, o'g'il</code>\n"
+        "Sinfdoshning ismi, tug‘ilgan kuni, jinsi va (ixtiyoriy) Telegram ID sini yuboring:\n"
+        "<code>Ism: 15-mart, qiz, 123456789</code>\n"
         "<i>(<code>KK.OO</code> ham qabul qilinadi)</i>",
         reply_markup=admin_action_nav_menu(),
         parse_mode="HTML",
@@ -2052,18 +2188,15 @@ async def save_admin_birthday(message: Message, state: FSMContext):
         return
     text = (message.text or "").strip()
     if ":" not in text:
-        await message.answer("Format noto‘g‘ri. <code>Ism: 15-mart, qiz</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+        await message.answer("Format noto‘g‘ri. <code>Ism: 15-mart, qiz, 123456789</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
         return
 
     name_raw, rest_raw = text.split(":", 1)
     name = name_raw.strip()
-    if "," in rest_raw:
-        raw_date, gender_raw = rest_raw.split(",", 1)
-        raw_date = raw_date.strip()
-        gender = _normalize_gender(gender_raw)
-    else:
-        raw_date = rest_raw.strip()
-        gender = "o'g'il"
+    parts = [p.strip() for p in rest_raw.split(",") if p.strip()]
+    raw_date = parts[0] if len(parts) >= 1 else ""
+    gender = _normalize_gender(parts[1]) if len(parts) >= 2 else "o'g'il"
+    user_id = _parse_optional_uid(parts[2]) if len(parts) >= 3 else None
 
     if len(name) < 2:
         await message.answer("Ism kamida 2 harfdan iborat bo‘lishi kerak.", reply_markup=admin_action_nav_menu())
@@ -2075,12 +2208,16 @@ async def save_admin_birthday(message: Message, state: FSMContext):
         return
 
     data = load_data()
-    data.setdefault("birthdays", {})[name.lower()] = {"name": name, "date": formatted, "gender": gender}
+    entry = {"name": name, "date": formatted, "gender": gender}
+    if user_id is not None:
+        entry["user_id"] = user_id
+    data.setdefault("birthdays", {})[name.lower()] = entry
     save_data(data)
 
     await state.clear()
     display_date = format_birthday_uz(formatted)
-    await message.answer(f"✅ <b>{html.escape(name)}</b> tug‘ilgan kuni (<b>{html.escape(display_date)}</b>, {gender}) taqvimga qo‘shildi.", reply_markup=main_menu("owner"), parse_mode="HTML")
+    uid_note = f", ID: <code>{user_id}</code>" if user_id is not None else ""
+    await message.answer(f"✅ <b>{html.escape(name)}</b> tug‘ilgan kuni (<b>{html.escape(display_date)}</b>, {gender}{uid_note}) taqvimga qo‘shildi.", reply_markup=main_menu("owner"), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "adm_birthday_edit")
@@ -2099,10 +2236,12 @@ async def cb_ask_birthday_manage(callback: CallbackQuery, state: FSMContext):
     for idx, (key, entry) in enumerate(birthdays.items(), start=1):
         if isinstance(entry, dict):
             b_name, b_date, b_gender = entry.get("name") or str(key), entry.get("date") or "", entry.get("gender") or "o'g'il"
+            b_uid = entry.get("user_id")
         else:
-            b_name, b_date, b_gender = str(key), str(entry), "o'g'il"
-        lines.append(f"{idx}. <b>{html.escape(b_name)}</b> — <b>{html.escape(format_birthday_uz(b_date))}</b> ({b_gender})")
-    lines.append("\n• O‘zgartirish: <code>Eski ism: Yangi ism, 15-mart, qiz</code>\n• O‘chirish: <code>ochirish Ism</code>")
+            b_name, b_date, b_gender, b_uid = str(key), str(entry), "o'g'il", None
+        uid_txt = f" | ID: <code>{b_uid}</code>" if b_uid else ""
+        lines.append(f"{idx}. <b>{html.escape(b_name)}</b> — <b>{html.escape(format_birthday_uz(b_date))}</b> ({b_gender}{uid_txt})")
+    lines.append("\n• O‘zgartirish: <code>Eski ism: Yangi ism, 15-mart, qiz, 123456789</code>\n• O‘chirish: <code>ochirish Ism</code>")
     await state.set_state(BotStates.waiting_birthday_manage)
     await callback.message.answer("\n".join(lines), reply_markup=admin_action_nav_menu(), parse_mode="HTML")
     await callback.answer()
@@ -2146,11 +2285,13 @@ async def process_birthday_manage(message: Message, state: FSMContext):
     existing_date = existing_entry.get("date") if isinstance(existing_entry, dict) else str(existing_entry)
     existing_name = existing_entry.get("name") if isinstance(existing_entry, dict) else old_name_raw.strip()
     existing_gender = existing_entry.get("gender") if isinstance(existing_entry, dict) else "o'g'il"
+    existing_uid = existing_entry.get("user_id") if isinstance(existing_entry, dict) else None
 
     parts = [p.strip() for p in new_part_raw.split(",") if p.strip()]
     new_name = parts[0] if len(parts) >= 1 else existing_name
     new_date_str = parts[1] if len(parts) >= 2 else existing_date
     new_gender = _normalize_gender(parts[2]) if len(parts) >= 3 else existing_gender
+    new_uid = _parse_optional_uid(parts[3]) if len(parts) >= 4 else existing_uid
 
     formatted_date = parse_birthday_date(new_date_str)
     if not formatted_date:
@@ -2158,12 +2299,16 @@ async def process_birthday_manage(message: Message, state: FSMContext):
         return
 
     birthdays.pop(old_key, None)
-    birthdays[new_name.lower()] = {"name": new_name, "date": formatted_date, "gender": new_gender}
+    updated_entry = {"name": new_name, "date": formatted_date, "gender": new_gender}
+    if new_uid is not None:
+        updated_entry["user_id"] = new_uid
+    birthdays[new_name.lower()] = updated_entry
     save_data(data)
 
     await state.clear()
     display_date = format_birthday_uz(formatted_date)
-    await message.answer(f"✅ Tug‘ilgan kun yangilandi: <b>{html.escape(new_name)}</b> — <b>{html.escape(display_date)}</b> ({new_gender})", reply_markup=main_menu("owner"), parse_mode="HTML")
+    uid_note = f", ID: <code>{new_uid}</code>" if new_uid is not None else ""
+    await message.answer(f"✅ Tug‘ilgan kun yangilandi: <b>{html.escape(new_name)}</b> — <b>{html.escape(display_date)}</b> ({new_gender}{uid_note})", reply_markup=main_menu("owner"), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "adm_broadcast")
@@ -2323,7 +2468,7 @@ def _days_until_birthday(mm_dd: str, today: date) -> int | None:
 async def show_birthdays(message: Message):
     data = load_data()
     birthdays = data.get("birthdays", {})
-    today = date.today()
+    today = today_tashkent()
     if not birthdays:
         await message.answer('<b>🎂 8-"B" tug‘ilgan kunlar taqvimi</b>\n\nHozircha tug‘ilgan kunlar kiritilmagan.', parse_mode="HTML")
         return
@@ -2441,7 +2586,7 @@ async def show_help(message: Message):
 @router.callback_query(F.data.startswith("sched_quick:"))
 async def show_quick_schedule(callback: CallbackQuery):
     mode = callback.data.split(":", 1)[1]
-    target_date = date.today() if mode == "today" else date.today() + timedelta(days=1)
+    target_date = today_tashkent() if mode == "today" else today_tashkent() + timedelta(days=1)
     weekday_idx = target_date.weekday()
     data = load_data()
     if weekday_idx == 6:
@@ -2492,16 +2637,22 @@ async def forward_anon_message(message: Message, state: FSMContext, bot: Bot):
     display_name = saved_name or sender.full_name or f"ID:{sender_id}"
     reply_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💬 Javob yozish", callback_data=f"reply_to:{sender_id}")]])
     safe_text = html.escape(message.text or "")
-    for owner_id in OWNER_IDS:
+    recipients = set(OWNER_IDS)
+    if FORWARD_TO_ADMINS:
+        recipients.update(get_admin_ids(data))
+    for admin_id in recipients:
+        u_rec = data.get("users", {}).get(str(admin_id), {})
+        if isinstance(u_rec, dict) and u_rec.get("blocked"):
+            continue
         try:
-            await bot.send_message(owner_id, f"<b>📩 Yangi murojaat:</b>\n👤 Kimdan: <b>{html.escape(display_name)}</b> (<code>{sender_id}</code>)\n\n{safe_text}", reply_markup=reply_kb, parse_mode="HTML")
+            await bot.send_message(admin_id, f"<b>📩 Yangi murojaat:</b>\n👤 Kimdan: <b>{html.escape(display_name)}</b> (<code>{sender_id}</code>)\n\n{safe_text}", reply_markup=reply_kb, parse_mode="HTML")
         except Exception:
             pass
     await message.answer("✅ Murojaatingiz adminga yuborildi.")
 
 
 async def run_duty_reminder_once(bot: Bot, force: bool = False) -> dict:
-    now = datetime.now()
+    now = now_tashkent()
     if not force and not (now.hour == REMINDER_HOUR and now.minute == REMINDER_MINUTE):
         return {"status": "skipped", "reason": "not_scheduled_time"}
 
@@ -2543,7 +2694,7 @@ async def run_duty_reminder_once(bot: Bot, force: bool = False) -> dict:
 
 
 async def run_birthday_greeting_once(bot: Bot, force: bool = False) -> dict:
-    now = datetime.now()
+    now = now_tashkent()
     if not force and not (now.hour == BIRTHDAY_HOUR and now.minute == BIRTHDAY_MINUTE):
         return {"status": "skipped", "reason": "not_scheduled_time"}
 
@@ -2559,6 +2710,7 @@ async def run_birthday_greeting_once(bot: Bot, force: bool = False) -> dict:
             entry.get("name") or str(key),
             _normalize_gender(entry.get("gender")),
             format_birthday_uz(entry.get("date") or today_dm),
+            _parse_optional_uid(str(entry.get("user_id") or "")),
         )
         for key, entry in data.get("birthdays", {}).items()
         if isinstance(entry, dict) and parse_birthday_date(entry.get("date") or "") == today_dm
@@ -2566,7 +2718,7 @@ async def run_birthday_greeting_once(bot: Bot, force: bool = False) -> dict:
     sent_count = 0
     if celebrants:
         blocks = ['🎂 <b>8-"B" sinf nomidan tabrik!</b>\n']
-        for name, gender, bday_uz in celebrants:
+        for name, gender, bday_uz, _ in celebrants:
             safe_name = html.escape(name)
             safe_date = html.escape(bday_uz)
             if gender == "qiz":
@@ -2588,6 +2740,20 @@ async def run_birthday_greeting_once(bot: Bot, force: bool = False) -> dict:
                     await asyncio.sleep(0.05)
                 except Exception:
                     pass
+        for name, _, bday_uz, b_uid in celebrants:
+            if b_uid is None:
+                continue
+            b_rec = data.get("users", {}).get(str(b_uid), {})
+            if isinstance(b_rec, dict) and b_rec.get("blocked"):
+                continue
+            try:
+                await bot.send_message(
+                    b_uid,
+                    f"🎁 Tug‘ilgan kuningiz muborak, <b>{html.escape(name)}</b>! Bugun (<b>{html.escape(bday_uz)}</b>) 8-\"B\" sinf sizni tabriklaydi! 🎉",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
     sent_map[today_key] = True
     for k in list(sent_map.keys()):
         if k != today_key:
@@ -2619,6 +2785,13 @@ def _authorized_cron() -> bool:
     return token == CRON_SECRET
 
 
+def _authorized_webhook() -> bool:
+    if not WEBHOOK_SECRET:
+        return True
+    header = request.headers.get("X-Telegram-Bot-Api-Secret-Token") or ""
+    return hmac.compare_digest(header, WEBHOOK_SECRET)
+
+
 app = Flask(__name__)
 dp = Dispatcher()
 dp.include_router(router)
@@ -2626,11 +2799,13 @@ dp.include_router(router)
 
 @app.get("/")
 def health():
-    return jsonify({"status": "ok", "bot": "8-B class bot", "host": WEBHOOK_HOST})
+    return jsonify({"status": "ok", "bot": "8-B class bot", "host": WEBHOOK_HOST, "tz": "Asia/Tashkent"})
 
 
 @app.post(WEBHOOK_PATH)
 def telegram_webhook():
+    if not _authorized_webhook():
+        return jsonify({"ok": False, "error": "invalid secret token"}), 403
     payload = request.get_json(force=True, silent=True)
     if not payload:
         return jsonify({"ok": False, "error": "empty payload"}), 400
@@ -2656,7 +2831,8 @@ def set_webhook_route():
     async def _set():
         bot = Bot(token=BOT_TOKEN)
         try:
-            await bot.set_webhook(url)
+            kwargs = {"secret_token": WEBHOOK_SECRET} if WEBHOOK_SECRET else {}
+            await bot.set_webhook(url, **kwargs)
             return await bot.get_webhook_info()
         finally:
             await bot.session.close()
