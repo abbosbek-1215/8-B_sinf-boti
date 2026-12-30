@@ -66,6 +66,76 @@ WEEKDAYS_UZ = [
     "Yakshanba",
 ]
 
+MONTHS_UZ = {
+    "01": "yanvar",
+    "02": "fevral",
+    "03": "mart",
+    "04": "aprel",
+    "05": "may",
+    "06": "iyun",
+    "07": "iyul",
+    "08": "avgust",
+    "09": "sentabr",
+    "10": "oktabr",
+    "11": "noyabr",
+    "12": "dekabr",
+}
+
+MONTH_NAMES_TO_MM = {
+    "yanvar": "01",
+    "fevral": "02",
+    "mart": "03",
+    "aprel": "04",
+    "may": "05",
+    "iyun": "06",
+    "iyul": "07",
+    "avgust": "08",
+    "sentabr": "09",
+    "sentyabr": "09",
+    "oktabr": "10",
+    "noyabr": "11",
+    "noyobr": "11",
+    "dekabr": "12",
+}
+
+
+def parse_birthday_date(raw_date: str) -> str | None:
+    s = (raw_date or "").strip().lower()
+    if not s:
+        return None
+
+    m_num = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})", s)
+    if m_num:
+        day, month = int(m_num.group(1)), int(m_num.group(2))
+        try:
+            return date(2024, month, day).strftime("%d.%m")
+        except ValueError:
+            return None
+
+    m_uz = re.fullmatch(r"(\d{1,2})[\s-]+([a-zA-Z’'`oʻgʻ]+)", s)
+    if m_uz:
+        day = int(m_uz.group(1))
+        month_key = m_uz.group(2).replace("’", "'").replace("ʻ", "'").replace("`", "'")
+        month_s = MONTH_NAMES_TO_MM.get(month_key)
+        if month_s:
+            try:
+                return date(2024, int(month_s), day).strftime("%d.%m")
+            except ValueError:
+                return None
+    return None
+
+
+def format_birthday_uz(date_str: str) -> str:
+    normalized = parse_birthday_date(date_str or "")
+    if not normalized:
+        return (date_str or "").strip()
+    day_s, month_s = normalized.split(".", 1)
+    month_name = MONTHS_UZ.get(month_s)
+    if not month_name:
+        return normalized
+    return f"{int(day_s)}-{month_name}"
+
+
 DEFAULT_DATA = {
     "users": {},
     "lesson_times": [
@@ -1965,7 +2035,13 @@ async def cb_ask_birthday(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Ruxsat yo‘q", show_alert=True)
         return
     await state.set_state(BotStates.waiting_birthday_edit)
-    await callback.message.answer("Sinfdoshning ismi, tug‘ilgan kuni va jinsini shu ko‘rinishda yuboring:\n<code>Ism: KK.OO, qiz</code> yoki <code>Ism: KK.OO, o'g'il</code>", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+    await callback.message.answer(
+        "Sinfdoshning ismi, tug‘ilgan kuni va jinsini shu ko‘rinishda yuboring:\n"
+        "<code>Ism: 15-mart, qiz</code> yoki <code>Ism: 15-mart, o'g'il</code>\n"
+        "<i>(<code>KK.OO</code> ham qabul qilinadi)</i>",
+        reply_markup=admin_action_nav_menu(),
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
@@ -1976,7 +2052,7 @@ async def save_admin_birthday(message: Message, state: FSMContext):
         return
     text = (message.text or "").strip()
     if ":" not in text:
-        await message.answer("Format noto‘g‘ri. <code>Ism: KK.OO, qiz</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+        await message.answer("Format noto‘g‘ri. <code>Ism: 15-mart, qiz</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
         return
 
     name_raw, rest_raw = text.split(":", 1)
@@ -1992,10 +2068,10 @@ async def save_admin_birthday(message: Message, state: FSMContext):
     if len(name) < 2:
         await message.answer("Ism kamida 2 harfdan iborat bo‘lishi kerak.", reply_markup=admin_action_nav_menu())
         return
-    try:
-        formatted = datetime.strptime(raw_date, "%d.%m").strftime("%d.%m")
-    except ValueError:
-        await message.answer("Sana noto‘g‘ri. <code>KK.OO</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+
+    formatted = parse_birthday_date(raw_date)
+    if not formatted:
+        await message.answer("Sana noto‘g‘ri. <code>15-mart</code> yoki <code>KK.OO</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
         return
 
     data = load_data()
@@ -2003,7 +2079,8 @@ async def save_admin_birthday(message: Message, state: FSMContext):
     save_data(data)
 
     await state.clear()
-    await message.answer(f"✅ <b>{html.escape(name)}</b> tug‘ilgan kuni (<code>{formatted}</code>, {gender}) taqvimga qo‘shildi.", reply_markup=main_menu("owner"), parse_mode="HTML")
+    display_date = format_birthday_uz(formatted)
+    await message.answer(f"✅ <b>{html.escape(name)}</b> tug‘ilgan kuni (<b>{html.escape(display_date)}</b>, {gender}) taqvimga qo‘shildi.", reply_markup=main_menu("owner"), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "adm_birthday_edit")
@@ -2024,8 +2101,8 @@ async def cb_ask_birthday_manage(callback: CallbackQuery, state: FSMContext):
             b_name, b_date, b_gender = entry.get("name") or str(key), entry.get("date") or "", entry.get("gender") or "o'g'il"
         else:
             b_name, b_date, b_gender = str(key), str(entry), "o'g'il"
-        lines.append(f"{idx}. <b>{html.escape(b_name)}</b> — <code>{b_date}</code> ({b_gender})")
-    lines.append("\n• O‘zgartirish: <code>Eski ism: Yangi ism, KK.OO, qiz</code>\n• O‘chirish: <code>ochirish Ism</code>")
+        lines.append(f"{idx}. <b>{html.escape(b_name)}</b> — <b>{html.escape(format_birthday_uz(b_date))}</b> ({b_gender})")
+    lines.append("\n• O‘zgartirish: <code>Eski ism: Yangi ism, 15-mart, qiz</code>\n• O‘chirish: <code>ochirish Ism</code>")
     await state.set_state(BotStates.waiting_birthday_manage)
     await callback.message.answer("\n".join(lines), reply_markup=admin_action_nav_menu(), parse_mode="HTML")
     await callback.answer()
@@ -2075,10 +2152,9 @@ async def process_birthday_manage(message: Message, state: FSMContext):
     new_date_str = parts[1] if len(parts) >= 2 else existing_date
     new_gender = _normalize_gender(parts[2]) if len(parts) >= 3 else existing_gender
 
-    try:
-        formatted_date = datetime.strptime(new_date_str, "%d.%m").strftime("%d.%m")
-    except ValueError:
-        await message.answer("❌ Sana noto‘g‘ri. <code>KK.OO</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
+    formatted_date = parse_birthday_date(new_date_str)
+    if not formatted_date:
+        await message.answer("❌ Sana noto‘g‘ri. <code>15-mart</code> yoki <code>KK.OO</code> ko‘rinishida yuboring:", reply_markup=admin_action_nav_menu(), parse_mode="HTML")
         return
 
     birthdays.pop(old_key, None)
@@ -2086,7 +2162,8 @@ async def process_birthday_manage(message: Message, state: FSMContext):
     save_data(data)
 
     await state.clear()
-    await message.answer(f"✅ Tug‘ilgan kun yangilandi: <b>{html.escape(new_name)}</b> — <code>{formatted_date}</code> ({new_gender})", reply_markup=main_menu("owner"), parse_mode="HTML")
+    display_date = format_birthday_uz(formatted_date)
+    await message.answer(f"✅ Tug‘ilgan kun yangilandi: <b>{html.escape(new_name)}</b> — <b>{html.escape(display_date)}</b> ({new_gender})", reply_markup=main_menu("owner"), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "adm_broadcast")
@@ -2225,8 +2302,11 @@ async def send_admin_reply(message: Message, state: FSMContext, bot: Bot):
 
 
 def _days_until_birthday(mm_dd: str, today: date) -> int | None:
+    normalized = parse_birthday_date(mm_dd or "")
+    if not normalized:
+        return None
     try:
-        day_s, month_s = mm_dd.split(".", 1)
+        day_s, month_s = normalized.split(".", 1)
         b_day, b_month = int(day_s), int(month_s)
         target = date(today.year, b_month, b_day)
     except ValueError:
@@ -2262,7 +2342,7 @@ async def show_birthdays(message: Message):
     lines = ['<b>🎂 8-"B" tug‘ilgan kunlar taqvimi:</b>\n']
     for days_left, name, bdate in upcoming:
         note = "🎉 <b>Bugun!</b>" if days_left == 0 else ("ertaga" if days_left == 1 else f"{days_left} kun qoldi")
-        lines.append(f"• <b>{html.escape(name)}</b> — <code>{bdate}</code> ({note})")
+        lines.append(f"• <b>{html.escape(name)}</b> — <b>{html.escape(format_birthday_uz(bdate))}</b> ({note})")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -2475,19 +2555,30 @@ async def run_birthday_greeting_once(bot: Bot, force: bool = False) -> dict:
         return {"status": "already_sent", "date": today_key}
 
     celebrants = [
-        (entry.get("name") or str(key), _normalize_gender(entry.get("gender")))
+        (
+            entry.get("name") or str(key),
+            _normalize_gender(entry.get("gender")),
+            format_birthday_uz(entry.get("date") or today_dm),
+        )
         for key, entry in data.get("birthdays", {}).items()
-        if isinstance(entry, dict) and entry.get("date") == today_dm
+        if isinstance(entry, dict) and parse_birthday_date(entry.get("date") or "") == today_dm
     ]
     sent_count = 0
     if celebrants:
         blocks = ['🎂 <b>8-"B" sinf nomidan tabrik!</b>\n']
-        for name, gender in celebrants:
+        for name, gender, bday_uz in celebrants:
             safe_name = html.escape(name)
+            safe_date = html.escape(bday_uz)
             if gender == "qiz":
-                blocks.append(f"🌸 Bugun 8-\"B\" sinfimizning go‘zal va iqtidorli qizi <b>{safe_name}</b>ning tug‘ilgan kuni! ✨")
+                blocks.append(
+                    f"🌸 Bugun (<b>{safe_date}</b>) 8-\"B\" sinfimizning go‘zal va iqtidorli qizi "
+                    f"<b>{safe_name}</b>ning tug‘ilgan kuni! ✨"
+                )
             else:
-                blocks.append(f"🎉 Bugun 8-\"B\" sinfimizning ishonchli va g‘ayratli o‘g‘loni <b>{safe_name}</b>ning tug‘ilgan kuni! 🚀")
+                blocks.append(
+                    f"🎉 Bugun (<b>{safe_date}</b>) 8-\"B\" sinfimizning ishonchli va g‘ayratli o‘g‘loni "
+                    f"<b>{safe_name}</b>ning tug‘ilgan kuni! 🚀"
+                )
         greeting_text = "\n\n".join(blocks)
         for uid_str, u_info in data.get("users", {}).items():
             if isinstance(u_info, dict) and u_info.get("unlocked") and not u_info.get("blocked"):
