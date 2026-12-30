@@ -16,6 +16,8 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeDefault,
     BufferedInputFile,
     CallbackQuery,
     FSInputFile,
@@ -61,6 +63,12 @@ POLL_TTL_SECONDS = 24 * 60 * 60
 GROUP_SIZE = 4
 MAX_NAME_CHANGES = 3
 MAX_INSTA_CHANGES = 5
+
+BOT_COMMANDS = [
+    BotCommand(command="start", description="Botni ishga tushirish va menyu"),
+    BotCommand(command="ism", description="Ism-familiyani o‘zgartirish"),
+    BotCommand(command="admin", description="Admin / Ega boshqaruv paneli"),
+]
 
 WEEKDAYS_UZ = [
     "Dushanba",
@@ -111,6 +119,43 @@ def now_tashkent() -> datetime:
 
 def today_tashkent() -> date:
     return now_tashkent().date()
+
+
+def _parse_last_seen(raw_val) -> datetime | None:
+    if not raw_val:
+        return None
+    if isinstance(raw_val, datetime):
+        dt = raw_val
+    else:
+        s = str(raw_val).strip()
+        if not s or s.lower() in {"none", "null", "noma’lum", "noma'lum"}:
+            return None
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            dt = None
+            for fmt in (
+                "%Y-%m-%d %H:%M:%S.%f",
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+                "%d.%m.%Y %H:%M:%S",
+                "%d.%m.%Y %H:%M",
+            ):
+                try:
+                    dt = datetime.strptime(s, fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                return None
+
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TASHKENT_TZ)
+    return dt.astimezone(TASHKENT_TZ)
+
+
+async def setup_bot_commands(bot: Bot) -> None:
+    await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeDefault())
 
 
 def parse_birthday_date(raw_date: str) -> str | None:
@@ -400,10 +445,8 @@ def _cleanup_expired_polls(data: dict) -> bool:
             continue
         created_ts = poll.get("created_ts")
         if created_ts is None and poll.get("created_at"):
-            try:
-                created_ts = datetime.strptime(poll["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TASHKENT_TZ).timestamp()
-            except ValueError:
-                created_ts = now_ts
+            parsed_created = _parse_last_seen(poll.get("created_at"))
+            created_ts = parsed_created.timestamp() if parsed_created else now_ts
         if now_ts - float(created_ts or now_ts) >= POLL_TTL_SECONDS:
             changed = True
             continue
@@ -1951,13 +1994,14 @@ async def show_admin_stats(callback: CallbackQuery):
         if isinstance(info, str):
             info = {"name": info, "last_seen": "Noma’lum", "messages_count": 0}
         name = html.escape(info.get("name") or f"ID:{uid}")
-        last_seen_str = info.get("last_seen") or "Noma’lum"
+        last_seen_raw = info.get("last_seen")
         msg_count = info.get("messages_count", 0)
         lock_badge = "⛔" if info.get("blocked") else ("🔓" if info.get("unlocked") else "🔒")
 
         status = "⚪️ Noaniq"
-        try:
-            last_dt = datetime.strptime(last_seen_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TASHKENT_TZ)
+        last_dt = _parse_last_seen(last_seen_raw)
+        if last_dt is not None:
+            last_seen_display = last_dt.strftime("%Y-%m-%d %H:%M:%S")
             diff = now - last_dt
             if diff <= timedelta(hours=24):
                 status = "🟢 Faol (24s)"
@@ -1966,10 +2010,13 @@ async def show_admin_stats(callback: CallbackQuery):
                 status = "🟡 Shu hafta"
             else:
                 status = "🔴 Uzoq vaqt"
-        except ValueError:
-            pass
+        else:
+            last_seen_display = html.escape(str(last_seen_raw or "Noma’lum"))
 
-        lines.append(f"{status} {lock_badge} — <b>{name}</b> (<code>{uid}</code>)\n   Oxirgi yozgan: <code>{last_seen_str}</code> | Xabarlar: <b>{msg_count}</b>")
+        lines.append(
+            f"{status} {lock_badge} — <b>{name}</b> (<code>{uid}</code>)\n"
+            f"   Oxirgi yozgan: <code>{last_seen_display}</code> | Xabarlar: <b>{msg_count}</b>"
+        )
 
     lines.insert(1, f"So‘nggi 24 soatda faol: <b>{active_24h}</b>\n")
     await callback.message.answer("\n".join(lines), reply_markup=admin_action_nav_menu(), parse_mode="HTML")
@@ -2833,12 +2880,29 @@ def set_webhook_route():
         try:
             kwargs = {"secret_token": WEBHOOK_SECRET} if WEBHOOK_SECRET else {}
             await bot.set_webhook(url, **kwargs)
+            await setup_bot_commands(bot)
             return await bot.get_webhook_info()
         finally:
             await bot.session.close()
 
     info = _run_coro(_set())
     return jsonify({"ok": True, "url": info.url, "pending_update_count": info.pending_update_count})
+
+
+@app.get("/set_commands")
+def set_commands_route():
+    if not _authorized_cron():
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
+    async def _cmds():
+        bot = Bot(token=BOT_TOKEN)
+        try:
+            await setup_bot_commands(bot)
+            return [c.model_dump() for c in await bot.get_my_commands(scope=BotCommandScopeDefault())]
+        finally:
+            await bot.session.close()
+
+    return jsonify({"ok": True, "commands": _run_coro(_cmds())})
 
 
 @app.get("/cron/tick")
