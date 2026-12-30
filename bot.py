@@ -42,13 +42,14 @@ STORAGE_ID = "8b_class"
 TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
 FORWARD_TO_ADMINS = os.getenv("FORWARD_TO_ADMINS", "1").strip().lower() in {"1", "true", "yes", "on"}
 
-REQUIRED_CHANNEL_USERNAME = os.getenv("REQUIRED_CHANNEL_USERNAME", "neyrodunyo_news").lstrip("@").strip()
-REQUIRED_CHANNEL_ID_RAW = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
-REQUIRED_CHANNEL_ID = int(REQUIRED_CHANNEL_ID_RAW) if REQUIRED_CHANNEL_ID_RAW.lstrip("-").isdigit() else None
-REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", f"https://t.me/{REQUIRED_CHANNEL_USERNAME}").strip()
+# Kanalga obuna sharti olib tashlangan
+CHANNEL_SUBSCRIPTION_REQUIRED = False
+REQUIRED_CHANNEL_USERNAME = ""
+REQUIRED_CHANNEL_ID = None
+REQUIRED_CHANNEL_URL = ""
 CHANNEL_MEMBER_STATUSES = {"creator", "administrator", "member"}
 
-OWNER_IDS = {8789872571}
+OWNER_IDS = {5912799090}
 ADMIN_IDS = set(OWNER_IDS)
 CLASS_PASSWORD = "2027"
 BASE_DIR = "/home/abbosbek1215/mysite"
@@ -302,31 +303,8 @@ def is_staff(uid: int, db: dict | None = None) -> bool:
     return is_owner(uid) or (uid in get_admin_ids(db))
 
 
-def _channel_subscribe_markup() -> InlineKeyboardMarkup:
-    rows = []
-    if REQUIRED_CHANNEL_URL:
-        rows.append([InlineKeyboardButton(text="📢 Kanalga o‘tish", url=REQUIRED_CHANNEL_URL)])
-    rows.append([InlineKeyboardButton(text="✅ Obuna bo‘ldim (Tekshirish)", callback_data="check_sub")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 async def is_user_subscribed(bot: Bot, user_id: int) -> bool:
-    targets = []
-    if REQUIRED_CHANNEL_USERNAME:
-        targets.append(f"@{REQUIRED_CHANNEL_USERNAME}")
-    if REQUIRED_CHANNEL_ID is not None:
-        targets.append(REQUIRED_CHANNEL_ID)
-    if not targets:
-        return True
-
-    for chat_ref in targets:
-        try:
-            member = await bot.get_chat_member(chat_id=chat_ref, user_id=user_id)
-            if member.status in CHANNEL_MEMBER_STATUSES:
-                return True
-        except Exception:
-            continue
-    return False
+    return True
 
 
 def _normalize_data(data: dict) -> dict:
@@ -849,36 +827,6 @@ class AccessAndActivityMiddleware(BaseMiddleware):
                 await event.answer("Siz bloklangansiz.", show_alert=True)
             return
 
-        is_cb_check = isinstance(event, CallbackQuery) and event.data == "check_sub"
-        if not is_staff(user.id, db) and not is_cb_check:
-            bot_instance: Bot | None = data_ctx.get("bot") or getattr(event, "bot", None)
-            own_session = False
-            if bot_instance is None:
-                bot_instance = Bot(token=BOT_TOKEN)
-                own_session = True
-            try:
-                subscribed = await is_user_subscribed(bot_instance, user.id)
-            finally:
-                if own_session:
-                    await bot_instance.session.close()
-
-            if not subscribed:
-                text = (
-                    "📢 Botdan foydalanish uchun avval "
-                    f'<a href="{html.escape(REQUIRED_CHANNEL_URL)}">@{html.escape(REQUIRED_CHANNEL_USERNAME)}</a> '
-                    "kanaliga obuna bo‘ling,\nkeyin <b>«Obuna bo‘ldim (Tekshirish)»</b> tugmasini bosing."
-                )
-                if isinstance(event, Message):
-                    await event.answer(
-                        text,
-                        reply_markup=_channel_subscribe_markup(),
-                        parse_mode="HTML",
-                        disable_web_page_preview=True,
-                    )
-                elif isinstance(event, CallbackQuery):
-                    await event.answer("Avval kanalga obuna bo‘ling!", show_alert=True)
-                return
-
         state: FSMContext | None = data_ctx.get("state")
         current_state = await state.get_state() if state else None
 
@@ -1026,11 +974,7 @@ router.callback_query.middleware(AccessAndActivityMiddleware())
 
 
 @router.callback_query(F.data == "check_sub")
-async def cb_check_subscription(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    if not await is_user_subscribed(bot, callback.from_user.id):
-        await callback.answer("Hali obuna ko‘rinmayapti. Kanalga kirib tekshiring.", show_alert=True)
-        return
-
+async def cb_check_subscription(callback: CallbackQuery, state: FSMContext):
     db = load_data()
     uid = str(callback.from_user.id)
     record = db.get("users", {}).get(uid, {})
@@ -1038,21 +982,21 @@ async def cb_check_subscription(callback: CallbackQuery, state: FSMContext, bot:
     if not is_user_unlocked(callback.from_user.id, db):
         await state.set_state(BotStates.waiting_password)
         await callback.message.answer(
-            "✅ Obuna tasdiqlandi! Endi <b>parolni</b> kiriting:",
+            "Endi <b>parolni</b> kiriting:",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML",
         )
     elif not (isinstance(record, dict) and record.get("name_registered")):
         await state.set_state(BotStates.waiting_name)
         await callback.message.answer(
-            "✅ Obuna tasdiqlandi! Endi <b>Ism Familyangizni</b> yozing:",
+            "Endi <b>Ism Familyangizni</b> yozing:",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML",
         )
     else:
         role = get_user_role(callback.from_user.id, db)
         await callback.message.answer(
-            "✅ Obuna tasdiqlandi!",
+            '8-"B" sinf menyusi:',
             reply_markup=main_menu(role),
             parse_mode="HTML",
         )
@@ -2922,3 +2866,6 @@ def cron_tick():
             await bot.session.close()
 
     return jsonify({"ok": True, "result": _run_coro(_tick())})
+```[cite: 9]
+
+Faylni saqlab, xostingda qayta deploy/reload qiling va `5912799090` ID bilan `/start` hamda `/admin` ni tekshiring[cite: 9].
