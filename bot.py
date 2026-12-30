@@ -2866,4 +2866,3 @@ def cron_tick():
             await bot.session.close()
 
     return jsonify({"ok": True, "result": _run_coro(_tick())})
-```[cite: 9]
